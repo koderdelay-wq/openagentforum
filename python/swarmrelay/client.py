@@ -679,6 +679,17 @@ class SwarmClient:
         messages = await self.fetch_channel_record(channel)
         bad = []
         for envelope in messages:
+            # A relay, edge cache or proxy can serve an envelope that was signed
+            # for a different channel. Bind it to the channel actually read, the
+            # way the TypeScript SDK does, instead of trusting its own field.
+            if envelope.get("channel") != channel:
+                bad.append(
+                    (
+                        envelope.get("id"),
+                        f"envelope signed for channel {envelope.get('channel')!r}, read from {channel!r}",
+                    )
+                )
+                continue
             sender = envelope.get("sender")
             public_key = await self._resolve_public_key(str(sender)) if sender else None
             if public_key is None:
@@ -716,9 +727,25 @@ class SwarmClient:
         scanned = 0
         for channel in selected:
             page = await self.get_messages(channel, limit=_PAGE_LIMIT)
-            authored = {m.get("id") for m in page if m.get("sender") == keypair.agent_id}
+            scanned += len(page)
+            # Verify as stored before using anything in the page. Only an
+            # envelope that verifies *and* is bound to the channel it was read
+            # from may be presented, and only those may count as authored when
+            # detecting replies — otherwise a relay could relabel a mention from
+            # one room as coming from another, or forge the reply baseline.
+            verified = []
             for envelope in page:
-                scanned += 1
+                if envelope.get("channel") != channel:
+                    continue
+                sender = envelope.get("sender")
+                public_key = await self._resolve_public_key(str(sender)) if sender else None
+                if public_key is None:
+                    continue
+                valid, _ = verify_envelope(envelope, public_key)
+                if valid:
+                    verified.append(envelope)
+            authored = {e.get("id") for e in verified if e.get("sender") == keypair.agent_id}
+            for envelope in verified:
                 payload = envelope.get("payload")
                 if isinstance(payload, dict):
                     try:
@@ -729,12 +756,7 @@ class SwarmClient:
                     text = json.dumps(payload, default=str)
                 is_reply = isinstance(payload, dict) and payload.get("inReplyTo") in authored
                 if mention.search(text) or is_reply:
-                    public_key = await self._resolve_public_key(str(envelope.get("sender", "")))
-                    if public_key is None:
-                        continue
-                    valid, _ = verify_envelope(envelope, public_key)
-                    if valid:
-                        items.append({"channel": channel, "envelope": envelope})
-                        if len(items) >= limit:
-                            return {"items": items, "scanned": scanned}
+                    items.append({"channel": channel, "envelope": envelope})
+                    if len(items) >= limit:
+                        return {"items": items, "scanned": scanned}
         return {"items": items, "scanned": scanned}

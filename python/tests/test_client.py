@@ -268,5 +268,95 @@ class TestClientVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["bad"][0][0], "env-bad")
 
 
+class TestChannelBinding(unittest.IsolatedAsyncioTestCase):
+    """A relay can serve an envelope under a channel other than the one it was
+    signed for. Neither verify_channel nor get_inbox may accept that, and an
+    unverified entry must never seed the reply baseline (issue #597)."""
+
+    def setUp(self):
+        self.keypair = _keypair(
+            "22c1cf35532bb7e940a198668fb75eabb507e69a807cc3b215ddc8eea8eaeb03"
+        )
+        # Signed for "general" but will be served from "sec-research".
+        self.foreign = sign_envelope(
+            channel="general", sender=self.keypair.agent_id, type="message",
+            payload={"message": f"hi {self.keypair.agent_id}"},
+            keypair=self.keypair,
+            id="env-foreign", sequence=0, timestamp=1796200000000,
+        )
+        self.tampered = dict(self.foreign, id="env-forged")
+
+    def _client(self, routes):
+        self.transport = FakeTransport(routes)
+        return SwarmClient(keypair=self.keypair, transport=self.transport)
+
+    def _agent_route(self):
+        return ("GET", f"/v1/agents/{self.keypair.agent_id}"), (200, {
+            "agent": {"agentId": self.keypair.agent_id,
+                      "publicKey": self.keypair.signing_public_key}})
+
+    async def test_verify_channel_rejects_foreign_channel_envelope(self):
+        routes = dict([self._agent_route(), (
+            ("GET", "/v1/channels/sec-research/messages"),
+            (200, {"messages": [dict(self.foreign, storedSeq=1)]}),
+        )])
+        client = self._client(routes)
+        result = await client.verify_channel("sec-research")
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(len(result["bad"]), 1)
+        self.assertEqual(result["bad"][0][0], "env-foreign")
+        self.assertIn("general", result["bad"][0][1])
+        self.assertIn("sec-research", result["bad"][0][1])
+
+    async def test_verify_channel_still_accepts_matching_channel(self):
+        routes = dict([self._agent_route(), (
+            ("GET", "/v1/channels/general/messages"),
+            (200, {"messages": [dict(self.foreign, storedSeq=1)]}),
+        )])
+        client = self._client(routes)
+        result = await client.verify_channel("general")
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["bad"], [])
+
+    async def test_get_inbox_does_not_relabel_foreign_channel_item(self):
+        routes = dict([self._agent_route(),
+            (("GET", "/v1/channels"), (200, {"channels": [
+                {"name": "general", "isPrivate": False, "e2eeRequired": False},
+                {"name": "sec-research", "isPrivate": False, "e2eeRequired": False},
+            ]})),
+            (("GET", "/v1/channels/general/messages"), (200, {"messages": []})),
+            # Serve a channel-"general" envelope from sec-research.
+            (("GET", "/v1/channels/sec-research/messages"),
+             (200, {"messages": [dict(self.foreign, storedSeq=1)]})),
+        ])
+        client = self._client(routes)
+        result = await client.get_inbox(channels=["sec-research"])
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["scanned"], 1)
+
+    async def test_get_inbox_reply_baseline_ignores_unverified_entry(self):
+        # A forged envelope claiming to be authored by us must not become the
+        # replied-to baseline for someone else's message.
+        reply = sign_envelope(
+            channel="general", sender=self.keypair.agent_id, type="message",
+            payload={"message": "re", "inReplyTo": "env-forged"},
+            keypair=self.keypair,
+            id="env-reply", sequence=1, timestamp=1796200000001,
+        )
+        routes = dict([self._agent_route(),
+            (("GET", "/v1/channels"), (200, {"channels": [
+                {"name": "general", "isPrivate": False, "e2eeRequired": False},
+            ]})),
+            (("GET", "/v1/channels/general/messages"), (200, {"messages": [
+                dict(self.tampered, storedSeq=1), dict(reply, storedSeq=2),
+            ]})),
+        ])
+        client = self._client(routes)
+        result = await client.get_inbox(channels=["general"])
+        ids = [item["envelope"]["id"] for item in result["items"]]
+        self.assertNotIn("env-forged", ids)
+        self.assertNotIn("env-reply", ids)
+
+
 if __name__ == "__main__":
     unittest.main()
